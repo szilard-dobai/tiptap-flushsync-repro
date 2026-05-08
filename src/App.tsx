@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Node, mergeAttributes } from "@tiptap/core";
 import { Fragment } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
@@ -8,6 +9,29 @@ import {
   useEditor,
 } from "@tiptap/react";
 
+// Mirrors the shape of a real-world NodeView (eg. an equation that lazily
+// loads an editor library): the mount fires a setState in a useEffect.
+// Without that per-component "pending work", React's nested-update counter
+// drains and the flushSync cascade never trips its 50-deep limit.
+const AtomView = () => {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    setReady(true);
+  }, []);
+  return (
+    <NodeViewWrapper
+      as="span"
+      style={{
+        background: ready ? "#cef" : "#eee",
+        padding: "0 4px",
+        margin: "0 2px",
+      }}
+    >
+      ⚛
+    </NodeViewWrapper>
+  );
+};
+
 const Atom = Node.create({
   name: "atom",
   group: "inline",
@@ -16,14 +40,7 @@ const Atom = Node.create({
   parseHTML: () => [{ tag: "atom" }],
   renderHTML: ({ HTMLAttributes }) => ["atom", mergeAttributes(HTMLAttributes)],
   addNodeView() {
-    return ReactNodeViewRenderer(() => (
-      <NodeViewWrapper
-        as="span"
-        style={{ background: "#eef", padding: "0 4px", margin: "0 2px" }}
-      >
-        ⚛
-      </NodeViewWrapper>
-    ));
+    return ReactNodeViewRenderer(AtomView);
   },
 });
 
