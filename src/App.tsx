@@ -44,14 +44,14 @@ const Atom = Node.create({
   },
 });
 
-const buildHtml = (n: number) =>
-  "<p>" + "<atom></atom>".repeat(n) + "</p>";
+const buildHtml = (n: number) => "<p>" + "<atom></atom>".repeat(n) + "</p>";
 
 export default function App() {
   const editor = useEditor({
     extensions: [StarterKit, Atom],
     content: "<p>Open the console, then click a button below.</p>",
     immediatelyRender: false,
+    onUpdate: ({ editor }) => console.log(editor.getJSON()),
   });
 
   // 1. Direct dispatch from a React event handler. Inside React's event
@@ -62,7 +62,7 @@ export default function App() {
     const atoms = Array.from({ length: n }, () => atomType.create());
     const tr = editor.state.tr.insert(
       editor.state.selection.from,
-      Fragment.fromArray(atoms),
+      Fragment.fromArray(atoms)
     );
     editor.view.dispatch(tr);
   };
