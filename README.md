@@ -1,7 +1,9 @@
 # tiptap flushSync repro
 
-Minimal reproduction for: "Maximum update depth exceeded when many React-backed
-NodeViews mount in a single transaction".
+Minimal reproduction for **"Maximum update depth exceeded"** when a single
+ProseMirror transaction mounts many React-backed NodeViews.
+
+Filed upstream as <https://github.com/ueberdosis/tiptap/issues/7811>.
 
 ## Run locally
 
@@ -10,49 +12,91 @@ npm install
 npm run dev
 ```
 
-1. Open the page, open DevTools console.
-2. Click **Insert 100** — the editor throws "Maximum update depth exceeded".
-3. Click **Insert 40** — works fine. The threshold is React's
-   `NESTED_UPDATE_LIMIT = 50`.
+Open the page, open DevTools, then try the buttons. Each button row uses a
+different trigger; all three reproduce identically once the threshold is hit.
 
-## Open in CodeSandbox
+| Button group | Trigger |
+| --- | --- |
+| 1 | `view.dispatch(tr)` from a React `onClick` |
+| 2 | `view.dispatch(tr)` via `setTimeout` (escapes React's event scope) |
+| 3 | Synthetic `ClipboardEvent` (the path the original report came in on) |
 
-Drag this folder into <https://codesandbox.io/s/vanilla>, or push it to a public
-GitHub repo and open via `https://codesandbox.io/s/github/<user>/<repo>`.
+Threshold is React's `NESTED_UPDATE_LIMIT = 50`. **Insert 40** works in every
+row; **Insert 100** throws.
 
-## What the bug looks like in the stack
+### The bug is sticky
+
+Once a single dispatch trips the limit, _every subsequent dispatch_ throws too
+— even one inserting 40 atoms. Page reload required. React's
+`nestedUpdateCount` only resets when a commit drains all pending work; the
+editor's churn from `useSyncExternalStore` re-renders never lets that happen.
+
+## Trigger conditions
+
+Two ingredients are both required to reproduce:
+
+1. **More than 50 React-backed NodeView instances are mounted in one
+   transaction.** Realistic for paste / `setContent` / bulk programmatic
+   insert.
+2. **The NodeView's React component fires `setState` from a mount-time
+   `useEffect`.** Anything that lazy-initialises a library, measures the DOM,
+   hydrates state from a ref, etc. The `AtomView` in [`src/App.tsx`](./src/App.tsx)
+   demonstrates this with a `useState` + `useEffect` pair — comment those two
+   lines out and the editor handles 1000+ atoms without complaint.
+
+Most non-trivial real-world NodeViews satisfy condition 2 (the original report
+was an `equation` NodeView that lazy-loads a MathML editor).
+
+## What the stack looks like
+
+From the CodeSandbox (Vite minifies/hoists frames above `flushSync`):
 
 ```
-forceStoreRerender (useSyncExternalStore subscriber)
-  ← setRenderer  (EditorContent.tsx:65)
-  ← ReactRenderer.render  (ReactRenderer.tsx:204)
-  ← flushSync  (ReactRenderer.tsx:188)
-  ← new ReactRenderer  (constructor)
-  ← ReactNodeView.mount
-  ← NodeViewDesc.create
-  ... iterDeco / updateChildren ...
-  ← EditorView.updateStateInner
-  ← Editor.dispatchTransaction
-  ← view.dispatch(tr)   ← single transaction inserts 100 atoms
+at getRootForUpdatedFiber              (react-dom)
+at enqueueConcurrentRenderForLane      (react-dom)
+at forceStoreRerender                  (useSyncExternalStore subscriber)
+at Set.forEach (subscribers)
+at Object.setRenderer                  (EditorContent.tsx, line 65)
+at ReactRenderer.render                (ReactRenderer.tsx, line 234)
+at flushSync                           (ReactRenderer.tsx, line 188)
 ```
 
-For each NodeView mounted, `ReactRenderer`'s constructor calls
-`flushSync(() => this.render())`. `render()` synchronously fires the
-`Portals` `useSyncExternalStore` subscribers via `setRenderer`, scheduling a
-re-render under the same React root. After 50 of these in one update cycle,
-React's `getRootForUpdatedFiber` throws.
+In a Next.js + React 19 dev build the same throw shows the rest of the chain:
+`new ReactRenderer` → `ReactNodeView.mount` → `NodeViewDesc.create` →
+`iterDeco` / `updateChildren` → `EditorView.updateStateInner` →
+`Editor.dispatchTransaction`, with `doPaste` at the bottom when the trigger is
+a real paste event.
 
-## Workaround used in our codebase
+## Why
 
-In `editorProps.handlePaste` (or any other place we know a bulk insert is
-about to happen), drop `editor.isEditorContentInitialized` to `false` before
-the transaction dispatches and restore it in a microtask. That forces
+For each NodeView mount, [`ReactRenderer`'s constructor](https://github.com/ueberdosis/tiptap/blob/v3.23.1/packages/react/src/ReactRenderer.tsx#L188)
+calls `flushSync(() => this.render())` whenever
+`editor.isEditorContentInitialized` is `true`. `render()` then calls
+[`setRenderer`](https://github.com/ueberdosis/tiptap/blob/v3.23.1/packages/react/src/EditorContent.tsx#L65)
+which synchronously notifies the `Portals` `useSyncExternalStore` subscriber,
+scheduling another commit under the same React root. With per-NodeView
+`setState` providing pending work after each commit, React's `nestedUpdateCount`
+keeps incrementing instead of resetting, and after 50 it bails out.
+
+Tiptap **already protects against this for initial page mount** —
+[`EditorContent.tsx:123-125`](https://github.com/ueberdosis/tiptap/blob/v3.23.1/packages/react/src/EditorContent.tsx#L123-L125)
+calls `createNodeViews()` _before_ setting `isEditorContentInitialized = true`,
+so the initial population takes the `queueMicrotask` branch and never trips
+the limit even with hundreds of NodeViews. The same protection just isn't
+available for bulk dispatches that happen later.
+
+## Workaround
+
+From `editorProps.handlePaste` (or anywhere a bulk insert is about to
+happen), drop `editor.isEditorContentInitialized = false` before the
+transaction dispatches and restore it in a `queueMicrotask`. That forces
 `ReactRenderer` down its `else` branch (`queueMicrotask` instead of
-`flushSync`) so subscriber notifications batch into a single Portals render.
+`flushSync`) so subscriber notifications batch into a single `Portals`
+re-render.
 
-This works because `isEditorContentInitialized` is the same flag tiptap
-itself uses to choose between sync and async rendering, but it's an
-internal property — hence this issue asking for a public alternative.
+It works because `isEditorContentInitialized` is the same flag tiptap itself
+uses to choose between sync and async rendering — but the flag is internal,
+hence the upstream issue asking for a public alternative.
 
 ## Versions
 
@@ -60,4 +104,3 @@ internal property — hence this issue asking for a public alternative.
   writing)
 - `react` / `react-dom` 19
 - Browser: Chromium-based
-```
